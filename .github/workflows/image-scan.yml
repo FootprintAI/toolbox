@@ -1,0 +1,128 @@
+# Reusable workflow: build a container image from scratch and scan it.
+#
+# Why --pull and --no-cache: a cached package-manager layer freezes OS packages,
+# so an image can keep a vulnerable version long after the fix is published.
+# Why callers should also run this on a schedule: a new CVE turns an unchanged
+# repository vulnerable; a pull-request-only scan never notices.
+name: image-scan
+
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        type: string
+        default: Dockerfile
+      context:
+        type: string
+        default: .
+      build-args:
+        description: Newline-separated KEY=VALUE pairs.
+        type: string
+        default: ""
+      runs-on:
+        description: JSON string or array of runner labels.
+        type: string
+        default: '"ubuntu-latest"'
+      sudo:
+        description: Run the container engine with sudo (rootful podman runners).
+        type: boolean
+        default: false
+      go-version-file:
+        description: If set, install Go from this file before `prepare`.
+        type: string
+        default: ""
+      prepare:
+        description: Shell run before the build (for example `go mod vendor`).
+        type: string
+        default: ""
+      enforce:
+        description: Fail the job on a fixable CRITICAL. false = report only.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: scan ${{ inputs.dockerfile }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: inputs.go-version-file != ''
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+
+      - name: Prepare build context
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+        run: bash -euo pipefail -c "$PREPARE"
+
+      - name: Build and scan
+        # Inputs reach the script through env, never by interpolation into it.
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          USE_SUDO: ${{ inputs.sudo }}
+          ENFORCE: ${{ inputs.enforce }}
+          TRIVY_IMAGE: docker.io/aquasec/trivy:0.58.1
+        run: |
+          set -euo pipefail
+          if command -v podman >/dev/null; then engine=podman; pull=--pull=always
+          elif command -v docker >/dev/null; then engine=docker; pull=--pull
+          else echo "::error::neither podman nor docker is available"; exit 1; fi
+
+          work="$(mktemp -d)"
+          tag="image-scan:${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$$-${RANDOM}"
+          run=("$engine"); cache="$HOME/.cache/image-scan-trivy"
+          if [ "$engine" = podman ]; then
+            # Short base-image names need a search registry on some runners.
+            printf 'unqualified-search-registries = ["docker.io"]\n' > "$work/registries.conf"
+          fi
+          if [ "$USE_SUDO" = true ]; then
+            # A separate cache: root-owned files must not poison a rootless one.
+            run=(sudo env "CONTAINERS_REGISTRIES_CONF=$work/registries.conf" "$engine")
+            cache="$HOME/.cache/image-scan-trivy-root"
+          else
+            export CONTAINERS_REGISTRIES_CONF="$work/registries.conf"
+          fi
+          cleanup() {
+            "${run[@]}" rmi -f "$tag" >/dev/null 2>&1 || true
+            if [ "$USE_SUDO" = true ]; then sudo rm -rf "$work"; else rm -rf "$work"; fi
+          }
+          trap cleanup EXIT
+          mkdir -p "$cache"
+
+          args=(build "$pull" --no-cache --platform linux/amd64 -f "$DOCKERFILE" -t "$tag")
+          while IFS= read -r kv; do
+            [ -n "$kv" ] && args+=(--build-arg "$kv")
+          done <<< "$BUILD_ARGS"
+          # A build that fails is a failed job even in report-only mode: a scan
+          # that did not happen must never look like a clean one.
+          "${run[@]}" "${args[@]}" "$CONTEXT"
+          "${run[@]}" save "$tag" -o "$work/image.tar"
+
+          trivy=("${run[@]}" run --rm -v "$work:/scan" -v "$cache:/root/.cache/trivy"
+                 "$TRIVY_IMAGE" image --input /scan/image.tar --no-progress
+                 --scanners vuln --ignore-unfixed)
+
+          # HIGH is informational.
+          "${trivy[@]}" --severity HIGH,CRITICAL --exit-code 0
+
+          # 10 = findings. Anything else non-zero is the scanner itself failing.
+          rc=0; "${trivy[@]}" --severity CRITICAL --exit-code 10 || rc=$?
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          case "$rc" in
+            0)  echo "No fixable CRITICAL in \`$DOCKERFILE\`." >> "$summary" ;;
+            10) echo "Fixable CRITICAL found in \`$DOCKERFILE\` (see log)." >> "$summary"
+                if [ "$ENFORCE" = true ]; then
+                  echo "::error::fixable CRITICAL vulnerability in $DOCKERFILE"; exit 1
+                fi
+                echo "::warning::fixable CRITICAL vulnerability in $DOCKERFILE (report-only)" ;;
+            *)  echo "::error::trivy failed with exit code $rc; the image was not scanned"; exit 1 ;;
+          esac
