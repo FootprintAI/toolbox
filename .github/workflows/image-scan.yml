@@ -55,6 +55,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: ${{ inputs.go-version-file }}
+          # No cache: uploading it from a self-hosted runner hung the job for
+          # over half an hour after the scan had already finished.
+          cache: false
 
       - name: Prepare build context
         if: inputs.prepare != ''
